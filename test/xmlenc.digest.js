@@ -691,3 +691,163 @@ describe('RetrievalMethod to a sibling EncryptedKey (Okta layout)', function () 
     });
   });
 });
+
+describe('native mgf1Hash vs JS OAEP fallback', function () {
+  var sinon = require('sinon');
+  var crypto = require('crypto');
+  var utils = require('../lib/utils');
+  var oaep = require('../lib/oaep');
+  var pub = fs.readFileSync(__dirname + '/test-auth0_rsa.pub');
+  var key = fs.readFileSync(__dirname + '/test-auth0.key');
+
+  function encryptOptions(extra) {
+    return Object.assign({
+      rsa_pub: pub,
+      pem: fs.readFileSync(__dirname + '/test-auth0.pem'),
+      encryptionAlgorithm: 'http://www.w3.org/2009/xmlenc11#aes256-gcm',
+      keyEncryptionAlgorithm: RSA_OAEP,
+      keyEncryptionDigest: 'sha256'
+    }, extra);
+  }
+
+  function mgf1pKeyInfo(wrapped) {
+    return '<KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#">' +
+      '<e:EncryptedKey xmlns:e="http://www.w3.org/2001/04/xmlenc#">' +
+      '<e:EncryptionMethod Algorithm="' + RSA_OAEP + '">' +
+      '<DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256" />' +
+      '</e:EncryptionMethod>' +
+      '<e:CipherData><e:CipherValue>' + wrapped.toString('base64') + '</e:CipherValue></e:CipherData>' +
+      '</e:EncryptedKey></KeyInfo>';
+  }
+
+  afterEach(function () {
+    sinon.restore();
+  });
+
+  describe('probe', function () {
+    // These tests inspect or poison the cached probe result; start and end with
+    // a clean cache so nothing leaks into other suites.
+    beforeEach(function () {
+      utils.resetMgf1HashProbe();
+    });
+
+    afterEach(function () {
+      utils.resetMgf1HashProbe();
+    });
+
+    it('reports the behaviour of this runtime', function () {
+      // Independent check: does a sha256/sha1 wrap decode as sha256/sha256?
+      var OAEP = crypto.constants.RSA_PKCS1_OAEP_PADDING;
+      var ct = crypto.publicEncrypt({ key: pub, padding: OAEP, oaepHash: 'sha256', mgf1Hash: 'sha1' }, Buffer.from('x'));
+      var ignored = true;
+      try { crypto.privateDecrypt({ key: key, padding: OAEP, oaepHash: 'sha256' }, ct); } catch (e) { ignored = false; }
+      assert.strictEqual(utils.nodeSupportsMgf1Hash(), !ignored);
+    });
+
+    it('runs once per process and caches the result', function () {
+      var spy = sinon.spy(crypto, 'generateKeyPairSync');
+      var first = utils.nodeSupportsMgf1Hash();
+      assert.strictEqual(utils.nodeSupportsMgf1Hash(), first);
+      assert.strictEqual(utils.nodeSupportsMgf1Hash(), first);
+      assert.equal(spy.callCount, 1);
+    });
+
+    it('treats an unexpected probe error as unsupported', function () {
+      sinon.stub(crypto, 'generateKeyPairSync').throws(new Error('boom'));
+      assert.strictEqual(utils.nodeSupportsMgf1Hash(), false);
+    });
+
+    it('is never run when the OAEP and MGF1 digests match', function (done) {
+      var probe = sinon.spy(utils, 'nodeSupportsMgf1Hash');
+      xmlenc.encrypt('sha1 everywhere', encryptOptions({ keyEncryptionDigest: 'sha1' }), function (err, result) {
+        if (err) return done(err);
+        xmlenc.decrypt(result, { key: key }, function (err2, decrypted) {
+          if (err2) return done(err2);
+          assert.equal(decrypted, 'sha1 everywhere');
+          assert.equal(probe.callCount, 0);
+          done();
+        });
+      });
+    });
+  });
+
+  describe('when the runtime supports mgf1Hash', function () {
+    beforeEach(function () {
+      if (!utils.nodeSupportsMgf1Hash()) this.skip();
+    });
+
+    it('encrypts and decrypts through native crypto, not the JS padding', function (done) {
+      var jsEncrypt = sinon.spy(oaep, 'publicEncryptOaep');
+      var jsDecrypt = sinon.spy(oaep, 'privateDecryptOaep');
+      xmlenc.encrypt('native', encryptOptions(), function (err, result) {
+        if (err) return done(err);
+        xmlenc.decrypt(result, { key: key }, function (err2, decrypted) {
+          if (err2) return done(err2);
+          assert.equal(decrypted, 'native');
+          assert.equal(jsEncrypt.callCount, 0);
+          assert.equal(jsDecrypt.callCount, 0);
+          done();
+        });
+      });
+    });
+
+    it('is not blocked in FIPS mode', function () {
+      var wrapped = oaep.publicEncryptOaep(pub, Buffer.alloc(32, 7), { oaepHash: 'sha256', mgf1Hash: 'sha1' });
+      sinon.stub(crypto, 'getFips').returns(1);
+      var recovered = xmlenc.decryptKeyInfo(mgf1pKeyInfo(wrapped), { key: key });
+      assert.equal(Buffer.compare(Buffer.from(recovered), Buffer.alloc(32, 7)), 0);
+    });
+
+    it('interoperates with the JS padding in both directions', function (done) {
+      var wrapped = oaep.publicEncryptOaep(pub, Buffer.alloc(32, 9), { oaepHash: 'sha256', mgf1Hash: 'sha1' });
+      var recovered = xmlenc.decryptKeyInfo(mgf1pKeyInfo(wrapped), { key: key });
+      assert.equal(Buffer.compare(Buffer.from(recovered), Buffer.alloc(32, 9)), 0);
+
+      xmlenc.encryptKeyInfo(Buffer.alloc(32, 5), encryptOptions(), function (err, keyInfo) {
+        if (err) return done(err);
+        var cipherValue = /<e:CipherValue>([^<]+)<\/e:CipherValue>/.exec(keyInfo)[1];
+        var pt = oaep.privateDecryptOaep(key, Buffer.from(cipherValue, 'base64'), { oaepHash: 'sha256', mgf1Hash: 'sha1' });
+        assert.equal(Buffer.compare(pt, Buffer.alloc(32, 5)), 0);
+        done();
+      });
+    });
+  });
+
+  describe('when the runtime does not support mgf1Hash', function () {
+    beforeEach(function () {
+      sinon.stub(utils, 'nodeSupportsMgf1Hash').returns(false);
+    });
+
+    it('falls back to the JS padding for encrypt and decrypt', function (done) {
+      var jsEncrypt = sinon.spy(oaep, 'publicEncryptOaep');
+      var jsDecrypt = sinon.spy(oaep, 'privateDecryptOaep');
+      xmlenc.encrypt('fallback', encryptOptions(), function (err, result) {
+        if (err) return done(err);
+        xmlenc.decrypt(result, { key: key }, function (err2, decrypted) {
+          if (err2) return done(err2);
+          assert.equal(decrypted, 'fallback');
+          assert.equal(jsEncrypt.callCount, 1);
+          assert.equal(jsDecrypt.callCount, 1);
+          done();
+        });
+      });
+    });
+
+    it('refuses to encrypt in FIPS mode', function (done) {
+      sinon.stub(crypto, 'getFips').returns(1);
+      xmlenc.encrypt('x', encryptOptions(), function (err) {
+        assert(err, 'expected an error');
+        assert.equal(err.code, 'ERR_XMLENC_FIPS_UNSUPPORTED');
+        done();
+      });
+    });
+
+    it('refuses to decrypt in FIPS mode', function () {
+      var wrapped = oaep.publicEncryptOaep(pub, Buffer.alloc(32), { oaepHash: 'sha256', mgf1Hash: 'sha1' });
+      sinon.stub(crypto, 'getFips').returns(1);
+      assert.throws(function () {
+        xmlenc.decryptKeyInfo(mgf1pKeyInfo(wrapped), { key: key });
+      }, function (e) { return e.code === 'ERR_XMLENC_FIPS_UNSUPPORTED'; });
+    });
+  });
+});
